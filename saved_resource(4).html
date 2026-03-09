@@ -1,0 +1,1125 @@
+<!DOCTYPE html>
+<!-- saved from url=(0012)about:srcdoc -->
+<html lang="en"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Economic Calendar — Trader Terminal</title>
+<meta name="description" content="Real-time economic calendar for traders. Track market-moving events with live countdown timers and impact ratings.">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;700&amp;family=Syne:wght@400;600;800&amp;display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #050810;
+    --surface: #0a0f1e;
+    --border: #1a2240;
+    --border-bright: #2a3560;
+    --accent: #f0a500;
+    --accent2: #00d4ff;
+    --red: #ff3b5c;
+    --green: #00e676;
+    --yellow: #ffd600;
+    --text: #c8d4f0;
+    --muted: #4a5880;
+    --high: #ff3b5c;
+    --medium: #ffd600;
+    --low: #4a5880;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'JetBrains Mono', monospace;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  body::before {
+    content: '';
+    position: fixed;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background: repeating-linear-gradient(
+      0deg, transparent, transparent 2px,
+      rgba(0,0,0,0.04) 2px, rgba(0,0,0,0.04) 4px
+    );
+    pointer-events: none;
+    z-index: 1000;
+  }
+
+  /* HEADER */
+  .terminal-header {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border-bright);
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    position: sticky;
+    top: 0;
+    z-index: 100;
+  }
+
+  .terminal-title {
+    font-family: 'Syne', sans-serif;
+    font-weight: 800;
+    font-size: 13px;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .terminal-title::before {
+    content: '▶';
+    font-size: 8px;
+    animation: blink 1.2s step-end infinite;
+  }
+
+  @keyframes blink {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0; }
+  }
+
+  .live-badge {
+    background: var(--red);
+    color: white;
+    font-size: 9px;
+    font-weight: 700;
+    padding: 2px 7px;
+    letter-spacing: 0.15em;
+    animation: pulse-badge 2s ease-in-out infinite;
+  }
+
+  @keyframes pulse-badge {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.6; }
+  }
+
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .clock {
+    font-size: 14px;
+    color: var(--accent2);
+    font-weight: 500;
+    letter-spacing: 0.1em;
+  }
+
+  /* NEXT EVENT BANNER */
+  .next-event-banner {
+    background: linear-gradient(90deg, rgba(240,165,0,0.12) 0%, rgba(240,165,0,0.03) 100%);
+    border-bottom: 1px solid rgba(240,165,0,0.3);
+    padding: 10px 24px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    font-size: 11px;
+  }
+
+  .next-label {
+    color: var(--accent);
+    font-weight: 700;
+    letter-spacing: 0.15em;
+    font-size: 10px;
+    white-space: nowrap;
+  }
+
+  .next-event-name {
+    color: white;
+    font-weight: 500;
+    font-size: 12px;
+  }
+
+  .countdown {
+    font-family: 'Syne', sans-serif;
+    font-weight: 800;
+    font-size: 18px;
+    color: var(--accent);
+    letter-spacing: 0.05em;
+    min-width: 100px;
+    text-align: right;
+    margin-left: auto;
+  }
+
+  .countdown-label {
+    font-size: 10px;
+    color: var(--muted);
+    text-align: right;
+    line-height: 1;
+  }
+
+  /* FILTERS */
+  .filters {
+    padding: 12px 24px;
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+
+  .filter-label {
+    font-size: 10px;
+    color: var(--muted);
+    letter-spacing: 0.1em;
+    margin-right: 4px;
+  }
+
+  .filter-btn {
+    background: transparent;
+    border: 1px solid var(--border-bright);
+    color: var(--muted);
+    padding: 4px 12px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    cursor: pointer;
+    letter-spacing: 0.1em;
+    transition: all 0.15s;
+    text-transform: uppercase;
+  }
+
+  .filter-btn:hover, .filter-btn.active { border-color: var(--accent); color: var(--accent); background: rgba(240,165,0,0.08); }
+  .filter-btn.impact-high.active { border-color: var(--red); color: var(--red); background: rgba(255,59,92,0.08); }
+  .filter-btn.impact-medium.active { border-color: var(--yellow); color: var(--yellow); background: rgba(255,214,0,0.08); }
+
+  .separator { width: 1px; height: 16px; background: var(--border-bright); margin: 0 4px; }
+
+  /* TABLE HEADER */
+  .table-header {
+    display: grid;
+    grid-template-columns: 70px 50px 200px 1fr 90px 90px 90px 36px;
+    padding: 6px 12px 6px 24px;
+    font-size: 9px;
+    letter-spacing: 0.15em;
+    color: var(--muted);
+    text-transform: uppercase;
+    border-bottom: 1px solid var(--border-bright);
+    gap: 8px;
+    margin-top: 0;
+    position: sticky;
+    top: 47px;
+    background: var(--bg);
+    z-index: 50;
+  }
+
+  .th-right { text-align: right; }
+
+  /* CALENDAR */
+  .calendar-container { padding: 0 24px 40px; }
+
+  .day-group { margin-top: 24px; }
+
+  .day-header {
+    font-family: 'Syne', sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 1px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .day-header.today { color: var(--accent2); border-color: rgba(0,212,255,0.3); }
+  .day-header.today::after { content: 'TODAY'; font-size: 9px; background: var(--accent2); color: var(--bg); padding: 1px 6px; font-weight: 700; }
+
+  .event-row {
+    display: grid;
+    grid-template-columns: 70px 50px 200px 1fr 90px 90px 90px 36px;
+    align-items: center;
+    padding: 9px 12px;
+    border-bottom: 1px solid rgba(26,34,64,0.6);
+    transition: background 0.1s;
+    cursor: pointer;
+    gap: 8px;
+  }
+
+  .event-row:hover { background: rgba(255,255,255,0.02); }
+  .event-row.upcoming { border-left: 2px solid transparent; }
+  .event-row.past { opacity: 0.4; }
+
+  .event-row.next-up {
+    background: rgba(240,165,0,0.06);
+    border-left: 2px solid var(--accent);
+    animation: glow-row 2s ease-in-out infinite;
+  }
+
+  @keyframes glow-row {
+    0%, 100% { background: rgba(240,165,0,0.06); }
+    50% { background: rgba(240,165,0,0.11); }
+  }
+
+  .col-time { font-size: 11px; color: var(--muted); }
+  .col-time.upcoming { color: var(--accent2); font-weight: 500; }
+  .col-flag { font-size: 16px; }
+  .col-event { font-size: 11px; color: var(--text); }
+  .col-event strong { color: white; font-weight: 500; }
+
+  .col-impact { display: flex; gap: 3px; align-items: center; }
+  .impact-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--border-bright); }
+  .impact-dot.filled.high { background: var(--red); }
+  .impact-dot.filled.medium { background: var(--yellow); }
+  .impact-dot.filled.low { background: var(--muted); }
+
+  .col-forecast, .col-previous, .col-actual { font-size: 11px; text-align: right; color: var(--muted); }
+  .col-actual.beat { color: var(--green); font-weight: 500; }
+  .col-actual.miss { color: var(--red); font-weight: 500; }
+  .col-actual.inline { color: var(--yellow); }
+
+  .col-alert { display: flex; justify-content: center; }
+
+  .alert-btn {
+    background: transparent;
+    border: 1px solid var(--border-bright);
+    color: var(--muted);
+    width: 24px; height: 24px;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; font-size: 11px;
+    transition: all 0.15s;
+  }
+
+  .alert-btn:hover, .alert-btn.active { border-color: var(--accent); color: var(--accent); background: rgba(240,165,0,0.1); }
+
+  .legend { display: flex; gap: 16px; align-items: center; margin-left: auto; font-size: 10px; }
+  .legend-item { display: flex; align-items: center; gap: 5px; color: var(--muted); }
+
+  /* MARKET STATUS */
+  .market-status { display: flex; gap: 16px; font-size: 10px; }
+  .market { display: flex; align-items: center; gap: 5px; color: var(--muted); }
+  .market-dot { width: 6px; height: 6px; border-radius: 50%; }
+  .market-dot.open { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .market-dot.closed { background: var(--red); }
+  .market-dot.pre { background: var(--yellow); }
+
+  /* TOAST */
+  .toast {
+    position: fixed;
+    bottom: 24px; right: 24px;
+    background: var(--surface);
+    border: 1px solid var(--accent);
+    padding: 12px 20px;
+    font-size: 11px;
+    z-index: 999;
+    transform: translateX(120%);
+    transition: transform 0.3s ease;
+    max-width: 280px;
+  }
+  .toast.show { transform: translateX(0); }
+  .toast-title { color: var(--accent); font-weight: 700; margin-bottom: 4px; font-size: 10px; letter-spacing: 0.1em; }
+  .toast-body { color: var(--text); }
+
+  /* FOOTER */
+  .footer {
+    border-top: 1px solid var(--border);
+    padding: 16px 24px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 10px;
+    color: var(--muted);
+    letter-spacing: 0.05em;
+  }
+
+  .footer a { color: var(--accent); text-decoration: none; }
+
+  @media (max-width: 768px) {
+    .event-row, .table-header {
+      grid-template-columns: 60px 36px 1fr 36px 70px 36px;
+    }
+    .col-forecast, .col-previous,
+    .th-forecast, .th-previous { display: none; }
+    .next-event-banner { flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body id="artifacts-component-root-html">
+
+<!-- HEADER -->
+<div class="terminal-header">
+  <div class="terminal-title">
+    Economic Calendar
+    <span class="live-badge">LIVE</span>
+  </div>
+  <div class="header-right">
+    <div class="market-status" id="marketStatus"><div class="market"><div class="market-dot closed"></div>NYSE</div><div class="market"><div class="market-dot closed"></div>LSE</div><div class="market"><div class="market-dot closed"></div>TSE</div></div>
+    <div>
+      <div class="clock" id="clock">22:04:56</div>
+      <div style="font-size:9px;color:var(--muted);text-align:right">UTC</div>
+    </div>
+  </div>
+</div>
+
+<!-- NEXT EVENT BANNER -->
+<div class="next-event-banner">
+  <span class="next-label">▶ NEXT EVENT</span>
+  <span class="next-event-name" id="nextEventName">🇺🇸 Non-Farm Payrolls (USD) — 08:30</span>
+  <div>
+    <div class="countdown" id="countdown">10:25:03</div>
+    <div class="countdown-label">countdown</div>
+  </div>
+</div>
+
+<!-- FILTERS -->
+<div class="filters">
+  <span class="filter-label">IMPACT:</span>
+  <button class="filter-btn impact-high active" onclick="toggleFilter(&#39;high&#39;,this)">🔴 High</button>
+  <button class="filter-btn impact-medium active" onclick="toggleFilter(&#39;medium&#39;,this)">🟡 Medium</button>
+  <button class="filter-btn active" onclick="toggleFilter(&#39;low&#39;,this)">⚪ Low</button>
+  <div class="separator"></div>
+  <span class="filter-label">CURRENCY:</span>
+  <button class="filter-btn active" onclick="toggleRegion(&#39;USD&#39;,this)">🇺🇸 USD</button>
+  <button class="filter-btn active" onclick="toggleRegion(&#39;EUR&#39;,this)">🇪🇺 EUR</button>
+  <button class="filter-btn active" onclick="toggleRegion(&#39;GBP&#39;,this)">🇬🇧 GBP</button>
+  <button class="filter-btn active" onclick="toggleRegion(&#39;JPY&#39;,this)">🇯🇵 JPY</button>
+  <button class="filter-btn active" onclick="toggleRegion(&#39;CNY&#39;,this)">🇨🇳 CNY</button>
+</div>
+
+<!-- TABLE HEADER -->
+<div class="table-header">
+  <div>TIME</div>
+  <div></div>
+  <div>EVENT</div>
+  <div>
+    <div class="legend">
+      <div class="legend-item"><div class="impact-dot filled high"></div> HIGH</div>
+      <div class="legend-item"><div class="impact-dot filled medium"></div> MED</div>
+      <div class="legend-item"><div class="impact-dot"></div> LOW</div>
+    </div>
+  </div>
+  <div class="th-right th-forecast">FORECAST</div>
+  <div class="th-right th-previous">PREVIOUS</div>
+  <div class="th-right">ACTUAL</div>
+  <div></div>
+</div>
+
+<!-- CALENDAR -->
+<div class="calendar-container" id="calendarContainer"><div class="day-group"><div class="day-header ">YESTERDAY</div><div class="event-row past ">
+        <div class="col-time ">08:30</div>
+        <div class="col-flag">🇺🇸</div>
+        <div class="col-event"><strong>CPI (MoM)</strong></div>
+        <div class="col-impact"><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div></div>
+        <div class="col-forecast">0.3%</div>
+        <div class="col-previous">0.4%</div>
+        <div class="col-actual beat">0.2%</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;CPI (MoM)&#39;,&#39;Sun Mar 08 2026 08:30:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row past ">
+        <div class="col-time ">08:30</div>
+        <div class="col-flag">🇺🇸</div>
+        <div class="col-event"><strong>Core CPI (MoM)</strong></div>
+        <div class="col-impact"><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div></div>
+        <div class="col-forecast">0.3%</div>
+        <div class="col-previous">0.3%</div>
+        <div class="col-actual miss">0.4%</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;Core CPI (MoM)&#39;,&#39;Sun Mar 08 2026 08:30:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row past ">
+        <div class="col-time ">10:00</div>
+        <div class="col-flag">🇪🇺</div>
+        <div class="col-event"><strong>German ZEW Economic Sentiment</strong></div>
+        <div class="col-impact"><div class="impact-dot filled medium"></div><div class="impact-dot filled medium"></div><div class="impact-dot "></div></div>
+        <div class="col-forecast">12.8</div>
+        <div class="col-previous">10.3</div>
+        <div class="col-actual beat">14.2</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;German ZEW Economic Sentiment&#39;,&#39;Sun Mar 08 2026 10:00:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row past ">
+        <div class="col-time ">14:30</div>
+        <div class="col-flag">🇬🇧</div>
+        <div class="col-event"><strong>UK GDP (QoQ)</strong></div>
+        <div class="col-impact"><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div></div>
+        <div class="col-forecast">0.1%</div>
+        <div class="col-previous">0.0%</div>
+        <div class="col-actual inline">0.1%</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;UK GDP (QoQ)&#39;,&#39;Sun Mar 08 2026 14:30:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div></div><div class="day-group"><div class="day-header today">TODAY</div><div class="event-row past ">
+        <div class="col-time ">08:30</div>
+        <div class="col-flag">🇺🇸</div>
+        <div class="col-event"><strong>Initial Jobless Claims</strong></div>
+        <div class="col-impact"><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div></div>
+        <div class="col-forecast">215K</div>
+        <div class="col-previous">221K</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;Initial Jobless Claims&#39;,&#39;Mon Mar 09 2026 08:30:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row past ">
+        <div class="col-time ">10:00</div>
+        <div class="col-flag">🇺🇸</div>
+        <div class="col-event"><strong>Fed Chair Powell Speech</strong></div>
+        <div class="col-impact"><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div></div>
+        <div class="col-forecast">—</div>
+        <div class="col-previous">—</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;Fed Chair Powell Speech&#39;,&#39;Mon Mar 09 2026 10:00:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row past ">
+        <div class="col-time ">11:00</div>
+        <div class="col-flag">🇪🇺</div>
+        <div class="col-event"><strong>ECB Economic Bulletin</strong></div>
+        <div class="col-impact"><div class="impact-dot filled medium"></div><div class="impact-dot filled medium"></div><div class="impact-dot "></div></div>
+        <div class="col-forecast">—</div>
+        <div class="col-previous">—</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;ECB Economic Bulletin&#39;,&#39;Mon Mar 09 2026 11:00:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row past ">
+        <div class="col-time ">14:00</div>
+        <div class="col-flag">🇺🇸</div>
+        <div class="col-event"><strong>Crude Oil Inventories</strong></div>
+        <div class="col-impact"><div class="impact-dot filled medium"></div><div class="impact-dot filled medium"></div><div class="impact-dot "></div></div>
+        <div class="col-forecast">-1.2M</div>
+        <div class="col-previous">3.6M</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;Crude Oil Inventories&#39;,&#39;Mon Mar 09 2026 14:00:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row past ">
+        <div class="col-time ">15:30</div>
+        <div class="col-flag">🇬🇧</div>
+        <div class="col-event"><strong>BoE MPC Member Speech</strong></div>
+        <div class="col-impact"><div class="impact-dot filled low"></div><div class="impact-dot "></div><div class="impact-dot "></div></div>
+        <div class="col-forecast">—</div>
+        <div class="col-previous">—</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;BoE MPC Member Speech&#39;,&#39;Mon Mar 09 2026 15:30:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row past ">
+        <div class="col-time ">16:00</div>
+        <div class="col-flag">🇺🇸</div>
+        <div class="col-event"><strong>30-Year Bond Auction</strong></div>
+        <div class="col-impact"><div class="impact-dot filled medium"></div><div class="impact-dot filled medium"></div><div class="impact-dot "></div></div>
+        <div class="col-forecast">4.52%</div>
+        <div class="col-previous">4.68%</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;30-Year Bond Auction&#39;,&#39;Mon Mar 09 2026 16:00:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div></div><div class="day-group"><div class="day-header ">TOMORROW</div><div class="event-row upcoming next-up">
+        <div class="col-time upcoming">08:30</div>
+        <div class="col-flag">🇺🇸</div>
+        <div class="col-event"><strong>Non-Farm Payrolls</strong></div>
+        <div class="col-impact"><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div></div>
+        <div class="col-forecast">185K</div>
+        <div class="col-previous">256K</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;Non-Farm Payrolls&#39;,&#39;Tue Mar 10 2026 08:30:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row upcoming ">
+        <div class="col-time upcoming">08:30</div>
+        <div class="col-flag">🇺🇸</div>
+        <div class="col-event"><strong>Unemployment Rate</strong></div>
+        <div class="col-impact"><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div></div>
+        <div class="col-forecast">4.1%</div>
+        <div class="col-previous">4.1%</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;Unemployment Rate&#39;,&#39;Tue Mar 10 2026 08:30:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row upcoming ">
+        <div class="col-time upcoming">08:30</div>
+        <div class="col-flag">🇺🇸</div>
+        <div class="col-event"><strong>Avg Hourly Earnings (MoM)</strong></div>
+        <div class="col-impact"><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div></div>
+        <div class="col-forecast">0.3%</div>
+        <div class="col-previous">0.3%</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;Avg Hourly Earnings (MoM)&#39;,&#39;Tue Mar 10 2026 08:30:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row upcoming ">
+        <div class="col-time upcoming">10:00</div>
+        <div class="col-flag">🇺🇸</div>
+        <div class="col-event"><strong>Michigan Consumer Sentiment</strong></div>
+        <div class="col-impact"><div class="impact-dot filled medium"></div><div class="impact-dot filled medium"></div><div class="impact-dot "></div></div>
+        <div class="col-forecast">73.2</div>
+        <div class="col-previous">71.1</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;Michigan Consumer Sentiment&#39;,&#39;Tue Mar 10 2026 10:00:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row upcoming ">
+        <div class="col-time upcoming">14:00</div>
+        <div class="col-flag">🇯🇵</div>
+        <div class="col-event"><strong>BoJ Policy Rate Decision</strong></div>
+        <div class="col-impact"><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div></div>
+        <div class="col-forecast">0.50%</div>
+        <div class="col-previous">0.25%</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;BoJ Policy Rate Decision&#39;,&#39;Tue Mar 10 2026 14:00:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div></div><div class="day-group"><div class="day-header ">WEDNESDAY, MARCH 11</div><div class="event-row upcoming ">
+        <div class="col-time upcoming">09:00</div>
+        <div class="col-flag">🇪🇺</div>
+        <div class="col-event"><strong>ECB Interest Rate Decision</strong></div>
+        <div class="col-impact"><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div></div>
+        <div class="col-forecast">2.65%</div>
+        <div class="col-previous">2.90%</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;ECB Interest Rate Decision&#39;,&#39;Wed Mar 11 2026 09:00:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row upcoming ">
+        <div class="col-time upcoming">09:45</div>
+        <div class="col-flag">🇪🇺</div>
+        <div class="col-event"><strong>ECB Press Conference</strong></div>
+        <div class="col-impact"><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div></div>
+        <div class="col-forecast">—</div>
+        <div class="col-previous">—</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;ECB Press Conference&#39;,&#39;Wed Mar 11 2026 09:45:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row upcoming ">
+        <div class="col-time upcoming">13:00</div>
+        <div class="col-flag">🇨🇳</div>
+        <div class="col-event"><strong>China CPI (YoY)</strong></div>
+        <div class="col-impact"><div class="impact-dot filled medium"></div><div class="impact-dot filled medium"></div><div class="impact-dot "></div></div>
+        <div class="col-forecast">0.5%</div>
+        <div class="col-previous">0.5%</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;China CPI (YoY)&#39;,&#39;Wed Mar 11 2026 13:00:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div><div class="event-row upcoming ">
+        <div class="col-time upcoming">15:00</div>
+        <div class="col-flag">🇬🇧</div>
+        <div class="col-event"><strong>UK CPI (YoY)</strong></div>
+        <div class="col-impact"><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div><div class="impact-dot filled high"></div></div>
+        <div class="col-forecast">3.0%</div>
+        <div class="col-previous">2.8%</div>
+        <div class="col-actual pending">—</div>
+        <div class="col-alert">
+          <button class="alert-btn " onclick="toggleAlert(&#39;UK CPI (YoY)&#39;,&#39;Wed Mar 11 2026 15:00:00 GMT+0100 (hora estándar de Europa central)&#39;,this)" title="Set alert">🔔</button>
+        </div>
+      </div></div></div>
+
+<!-- FOOTER -->
+<div class="footer">
+  <span>ECONOMIC CALENDAR · TRADER TERMINAL · Data updated in real-time</span>
+  <span>Built with ♥ for traders</span>
+</div>
+
+<!-- TOAST -->
+<div class="toast" id="toast">
+  <div class="toast-title" id="toastTitle">ALERT SET</div>
+  <div class="toast-body" id="toastBody"></div>
+</div>
+
+<script>
+const now = new Date();
+const today = new Date(now);
+today.setHours(0,0,0,0);
+
+function makeDate(dayOffset, h, m) {
+  const d = new Date(today);
+  d.setDate(d.getDate() + dayOffset);
+  d.setHours(h, m, 0, 0);
+  return d;
+}
+
+const events = [
+  // TODAY
+  { time: makeDate(0, 8, 30),  currency: 'USD', flag: '🇺🇸', name: 'Initial Jobless Claims',           impact: 'high',   forecast: '215K',   previous: '221K',   actual: null },
+  { time: makeDate(0, 10, 0),  currency: 'USD', flag: '🇺🇸', name: 'Fed Chair Powell Speech',          impact: 'high',   forecast: '—',      previous: '—',      actual: null },
+  { time: makeDate(0, 11, 0),  currency: 'EUR', flag: '🇪🇺', name: 'ECB Economic Bulletin',            impact: 'medium', forecast: '—',      previous: '—',      actual: null },
+  { time: makeDate(0, 14, 0),  currency: 'USD', flag: '🇺🇸', name: 'Crude Oil Inventories',            impact: 'medium', forecast: '-1.2M',  previous: '3.6M',   actual: null },
+  { time: makeDate(0, 15, 30), currency: 'GBP', flag: '🇬🇧', name: 'BoE MPC Member Speech',            impact: 'low',    forecast: '—',      previous: '—',      actual: null },
+  { time: makeDate(0, 16, 0),  currency: 'USD', flag: '🇺🇸', name: '30-Year Bond Auction',             impact: 'medium', forecast: '4.52%',  previous: '4.68%',  actual: null },
+
+  // YESTERDAY
+  { time: makeDate(-1, 8, 30), currency: 'USD', flag: '🇺🇸', name: 'CPI (MoM)',                        impact: 'high',   forecast: '0.3%',   previous: '0.4%',   actual: '0.2%', beat: true },
+  { time: makeDate(-1, 8, 30), currency: 'USD', flag: '🇺🇸', name: 'Core CPI (MoM)',                   impact: 'high',   forecast: '0.3%',   previous: '0.3%',   actual: '0.4%', beat: false },
+  { time: makeDate(-1, 10, 0), currency: 'EUR', flag: '🇪🇺', name: 'German ZEW Economic Sentiment',    impact: 'medium', forecast: '12.8',   previous: '10.3',   actual: '14.2', beat: true },
+  { time: makeDate(-1, 14, 30),currency: 'GBP', flag: '🇬🇧', name: 'UK GDP (QoQ)',                     impact: 'high',   forecast: '0.1%',   previous: '0.0%',   actual: '0.1%', beat: null },
+
+  // TOMORROW
+  { time: makeDate(1, 8, 30),  currency: 'USD', flag: '🇺🇸', name: 'Non-Farm Payrolls',                impact: 'high',   forecast: '185K',   previous: '256K',   actual: null },
+  { time: makeDate(1, 8, 30),  currency: 'USD', flag: '🇺🇸', name: 'Unemployment Rate',                impact: 'high',   forecast: '4.1%',   previous: '4.1%',   actual: null },
+  { time: makeDate(1, 8, 30),  currency: 'USD', flag: '🇺🇸', name: 'Avg Hourly Earnings (MoM)',        impact: 'high',   forecast: '0.3%',   previous: '0.3%',   actual: null },
+  { time: makeDate(1, 10, 0),  currency: 'USD', flag: '🇺🇸', name: 'Michigan Consumer Sentiment',      impact: 'medium', forecast: '73.2',   previous: '71.1',   actual: null },
+  { time: makeDate(1, 14, 0),  currency: 'JPY', flag: '🇯🇵', name: 'BoJ Policy Rate Decision',         impact: 'high',   forecast: '0.50%',  previous: '0.25%',  actual: null },
+
+  // DAY +2
+  { time: makeDate(2, 9, 0),   currency: 'EUR', flag: '🇪🇺', name: 'ECB Interest Rate Decision',       impact: 'high',   forecast: '2.65%',  previous: '2.90%',  actual: null },
+  { time: makeDate(2, 9, 45),  currency: 'EUR', flag: '🇪🇺', name: 'ECB Press Conference',             impact: 'high',   forecast: '—',      previous: '—',      actual: null },
+  { time: makeDate(2, 13, 0),  currency: 'CNY', flag: '🇨🇳', name: 'China CPI (YoY)',                  impact: 'medium', forecast: '0.5%',   previous: '0.5%',   actual: null },
+  { time: makeDate(2, 15, 0),  currency: 'GBP', flag: '🇬🇧', name: 'UK CPI (YoY)',                     impact: 'high',   forecast: '3.0%',   previous: '2.8%',   actual: null },
+];
+
+let activeFilters = { high: true, medium: true, low: true };
+let activeRegions = { USD: true, EUR: true, GBP: true, JPY: true, CNY: true };
+let alertedEvents = new Set();
+
+function formatTime(date) {
+  return date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+function formatDay(date) {
+  const d = new Date(date); d.setHours(0,0,0,0);
+  const diff = (d - today) / 86400000;
+  if (diff === 0) return 'TODAY';
+  if (diff === -1) return 'YESTERDAY';
+  if (diff === 1) return 'TOMORROW';
+  return d.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }).toUpperCase();
+}
+
+function getImpactDots(impact) {
+  const levels = { high: 3, medium: 2, low: 1 };
+  const count = levels[impact] || 1;
+  let html = '';
+  for (let i = 0; i < 3; i++) html += `<div class="impact-dot ${i < count ? 'filled ' + impact : ''}"></div>`;
+  return html;
+}
+
+function isPast(date) { return date < new Date(); }
+
+function getNextEvent() {
+  const n = new Date();
+  return events
+    .filter(e => e.time > n && activeFilters[e.impact] && activeRegions[e.currency])
+    .sort((a, b) => a.time - b.time)[0] || null;
+}
+
+function formatCountdown(ms) {
+  if (ms <= 0) return '00:00:00';
+  const h = Math.floor(ms / 3600000);
+  const m = Math.floor((ms % 3600000) / 60000);
+  const s = Math.floor((ms % 60000) / 1000);
+  return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+}
+
+function renderCalendar() {
+  const container = document.getElementById('calendarContainer');
+  const filtered = events.filter(e => activeFilters[e.impact] && activeRegions[e.currency]);
+
+  const groups = {};
+  filtered.forEach(e => {
+    const d = new Date(e.time); d.setHours(0,0,0,0);
+    const key = d.getTime();
+    if (!groups[key]) groups[key] = { date: d, events: [] };
+    groups[key].events.push(e);
+  });
+
+  const nextEvt = getNextEvent();
+  let html = '';
+
+  Object.keys(groups).sort((a,b) => a-b).forEach(key => {
+    const group = groups[key];
+    const isToday = (group.date - today) / 86400000 === 0;
+    html += `<div class="day-group"><div class="day-header ${isToday ? 'today' : ''}">${formatDay(group.date)}</div>`;
+
+    group.events.sort((a,b) => a.time - b.time).forEach(evt => {
+      const past = isPast(evt.time);
+      const isNext = nextEvt && evt.time.getTime() === nextEvt.time.getTime() && evt.name === nextEvt.name;
+      const alerted = alertedEvents.has(evt.name + evt.time);
+
+      let actualClass = 'pending', actualVal = '—';
+      if (evt.actual !== null) {
+        actualVal = evt.actual;
+        actualClass = evt.beat === true ? 'beat' : evt.beat === false ? 'miss' : 'inline';
+      }
+
+      html += `<div class="event-row ${past ? 'past' : 'upcoming'} ${isNext ? 'next-up' : ''}">
+        <div class="col-time ${!past ? 'upcoming' : ''}">${formatTime(evt.time)}</div>
+        <div class="col-flag">${evt.flag}</div>
+        <div class="col-event"><strong>${evt.name}</strong></div>
+        <div class="col-impact">${getImpactDots(evt.impact)}</div>
+        <div class="col-forecast">${evt.forecast}</div>
+        <div class="col-previous">${evt.previous}</div>
+        <div class="col-actual ${actualClass}">${actualVal}</div>
+        <div class="col-alert">
+          <button class="alert-btn ${alerted ? 'active' : ''}" onclick="toggleAlert('${evt.name}','${evt.time}',this)" title="Set alert">🔔</button>
+        </div>
+      </div>`;
+    });
+    html += `</div>`;
+  });
+
+  if (!html) html = '<div style="padding:40px;text-align:center;color:var(--muted);font-size:12px;">No events match current filters</div>';
+  container.innerHTML = html;
+}
+
+function updateClock() {
+  const n = new Date();
+  document.getElementById('clock').textContent = n.toLocaleTimeString('en-US', { hour12: false });
+
+  const next = getNextEvent();
+  if (next) {
+    const diff = next.time - n;
+    document.getElementById('countdown').textContent = formatCountdown(diff);
+    document.getElementById('nextEventName').textContent = `${next.flag} ${next.name} (${next.currency}) — ${formatTime(next.time)}`;
+
+    if (diff > 0 && diff < 300000 && alertedEvents.has(next.name + next.time)) {
+      showToast('⚠️ IN 5 MIN', `${next.flag} ${next.name}`);
+    }
+  } else {
+    document.getElementById('countdown').textContent = '--:--:--';
+    document.getElementById('nextEventName').textContent = 'No more events today';
+  }
+}
+
+function updateMarketStatus() {
+  const h = new Date().getUTCHours();
+  const markets = [
+    { name: 'NYSE', open: h >= 14 && h < 21, pre: h >= 13 && h < 14 },
+    { name: 'LSE',  open: h >= 8  && h < 16, pre: h >= 7  && h < 8  },
+    { name: 'TSE',  open: h >= 0  && h < 6,  pre: false },
+  ];
+  document.getElementById('marketStatus').innerHTML = markets.map(m =>
+    `<div class="market"><div class="market-dot ${m.open ? 'open' : m.pre ? 'pre' : 'closed'}"></div>${m.name}</div>`
+  ).join('');
+}
+
+function toggleFilter(key, btn) {
+  activeFilters[key] = !activeFilters[key];
+  btn.classList.toggle('active', activeFilters[key]);
+  renderCalendar();
+}
+
+function toggleRegion(key, btn) {
+  activeRegions[key] = !activeRegions[key];
+  btn.classList.toggle('active', activeRegions[key]);
+  renderCalendar();
+}
+
+function toggleAlert(name, time, btn) {
+  const key = name + time;
+  if (alertedEvents.has(key)) {
+    alertedEvents.delete(key);
+    btn.classList.remove('active');
+    showToast('ALERT REMOVED', name);
+  } else {
+    alertedEvents.add(key);
+    btn.classList.add('active');
+    showToast('ALERT SET ✓', `${name} — you'll be notified 5 min before`);
+    if (Notification.permission === 'default') Notification.requestPermission();
+  }
+}
+
+function showToast(title, body) {
+  const t = document.getElementById('toast');
+  document.getElementById('toastTitle').textContent = title;
+  document.getElementById('toastBody').textContent = body;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 3500);
+}
+
+renderCalendar();
+updateClock();
+updateMarketStatus();
+setInterval(updateClock, 1000);
+setInterval(updateMarketStatus, 60000);
+setInterval(renderCalendar, 60000);
+</script>
+
+
+</body></html>
